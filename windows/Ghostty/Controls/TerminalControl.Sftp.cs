@@ -2,20 +2,26 @@ using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading.Tasks;
+using System.Runtime.InteropServices;
+using Ghostty.Clipboard;
+using Ghostty.Core.Clipboard;
 using Ghostty.Core.Profiles.Tracking;
 using Ghostty.Core.Ssh;
 using Ghostty.Interop;
 using Ghostty.Ssh;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.UI.Xaml;
 using Windows.ApplicationModel.DataTransfer;
+using WinClipboard = Windows.ApplicationModel.DataTransfer.Clipboard;
 
 namespace Ghostty.Controls;
 
 /// <summary>
 /// File transfer for a pane that is inside an ssh session: files dropped
-/// on it are uploaded to the host, and a file name on screen can be
-/// downloaded from the pane menu. A pane that is not in ssh treats a drop
-/// the way terminals usually do and types the paths.
+/// on it are uploaded to the host, a file name on screen can be
+/// downloaded from the pane menu, and a pasted image is uploaded and its
+/// path typed. A pane that is not in ssh treats a drop the way terminals
+/// usually do and types the paths, and pastes as it always has.
 /// </summary>
 public sealed partial class TerminalControl
 {
@@ -25,6 +31,10 @@ public sealed partial class TerminalControl
     // Resolved when a drag enters, because DragOver fires continuously and
     // answering "is this pane in ssh" walks the process list.
     private SshTarget? _dragSshTarget;
+
+    // True while an image paste is uploading: a held Ctrl+V auto-repeats,
+    // and each repeat must not start another upload of the same image.
+    private bool _imagePasteBusy;
 
     /// <summary>
     /// The ssh session this pane's shell is running, or null. A process
@@ -79,6 +89,82 @@ public sealed partial class TerminalControl
         if (answer is not { } a) return;
 
         await SftpTransfers.DownloadAsync(offer.Target, a.RemotePath, a.LocalDirectory, window.OpenCommandTab);
+    }
+
+    /// <summary>
+    /// Ctrl+V, Ctrl+Shift+V and Shift+Insert: the keys Windows terminals
+    /// paste with. Only these start an image paste, whatever the user has
+    /// bound paste to, so a binding change can never make an ordinary key
+    /// upload anything.
+    /// </summary>
+    private static bool IsImagePasteChord(Windows.System.VirtualKey key, Windows.System.VirtualKeyModifiers chord) =>
+        (key == Windows.System.VirtualKey.V &&
+            chord is Windows.System.VirtualKeyModifiers.Control
+                or (Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift)) ||
+        (key == Windows.System.VirtualKey.Insert && chord == Windows.System.VirtualKeyModifiers.Shift);
+
+    /// <summary>
+    /// Start an image paste when the clipboard holds only an image and this
+    /// pane is in ssh; true when it took the key. Anything else -- text on
+    /// the clipboard (even beside an image), copied files, a pane outside
+    /// ssh -- returns false and the key pastes as it always has.
+    /// </summary>
+    private bool TryStartImagePaste(Windows.System.VirtualKey key, Windows.System.VirtualKeyModifiers chord)
+    {
+        if (!IsImagePasteChord(key, chord)) return false;
+        if (_surfaceDisposed || _surface.Handle == IntPtr.Zero) return false;
+
+        try
+        {
+            var view = WinClipboard.GetContent();
+            if (!view.Contains(StandardDataFormats.Bitmap) ||
+                view.Contains(StandardDataFormats.Text) ||
+                view.Contains(StandardDataFormats.StorageItems))
+                return false;
+        }
+        catch (COMException)
+        {
+            // Clipboard held by another process: let the normal paste try.
+            return false;
+        }
+
+        // A repeat while the first upload runs is swallowed, not pasted.
+        if (_imagePasteBusy) return true;
+
+        // The process lookup runs only now, for an image-only clipboard.
+        if (TryGetSshTarget() is not { } target) return false;
+        _ = PasteImageAsync(target);
+        return true;
+    }
+
+    private async System.Threading.Tasks.Task PasteImageAsync(SshTarget target)
+    {
+        _imagePasteBusy = true;
+        try
+        {
+            var backend = new WinUiClipboardBackend(DispatcherQueue, NullLogger<WinUiClipboardBackend>.Instance);
+            var payloads = await backend.ReadAsync([ClipboardMime.ImagePng]);
+            if (payloads.Count == 0 || payloads[0].Data.IsEmpty)
+            {
+                App.NotificationService?.Show(new Ghostty.Core.Notifications.Notice
+                {
+                    Title = "Could not paste the image",
+                    Message = "The clipboard image could not be read. Copy it again and retry.",
+                    Severity = Ghostty.Core.Notifications.NoticeSeverity.Error,
+                });
+                return;
+            }
+
+            await SftpTransfers.PasteImageAsync(target, payloads[0].Data.ToArray(), SendTextToPane);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[TerminalControl] image paste failed: {ex}");
+        }
+        finally
+        {
+            _imagePasteBusy = false;
+        }
     }
 
     private void OnDragEnter(object sender, DragEventArgs e)
@@ -176,8 +262,15 @@ public sealed partial class TerminalControl
             if (NeedsQuoting(path)) sb.Append('"').Append(path).Append('"');
             else sb.Append(path);
         }
-        if (_surfaceDisposed || _surface.Handle == IntPtr.Zero || sb.Length == 0) return;
-        var bytes = Encoding.UTF8.GetBytes(sb.ToString());
+        SendTextToPane(sb.ToString());
+    }
+
+    // Text into the pane as if pasted: libghostty applies bracketed paste
+    // when the program asked for it. A pane closed meanwhile gets nothing.
+    private void SendTextToPane(string text)
+    {
+        if (_surfaceDisposed || _surface.Handle == IntPtr.Zero || text.Length == 0) return;
+        var bytes = Encoding.UTF8.GetBytes(text);
         unsafe
         {
             fixed (byte* p = bytes)

@@ -3276,6 +3276,16 @@ public sealed partial class TerminalControl : UserControl, ISearchHost
         // WM_CHAR text) does not forward a control char to libghostty as
         // text. Without this, the shell sees the C0 control char even
         // though we filtered the key event itself.
+        // An image on the clipboard pasted into an ssh pane is uploaded and
+        // its path typed (TerminalControl.Sftp.cs); every other paste goes
+        // to libghostty unchanged. The character is suppressed like a
+        // residual chord's, so Ctrl+V's C0 byte does not follow.
+        if (TryStartImagePaste(key, ChordModifiers(mods)))
+        {
+            _suppressNextCharacter = true;
+            return true;
+        }
+
         if (KeyBindings.WindowsOnly.Match(ChordModifiers(mods), key) is { } residualAction)
         {
             Host?.RequestPaneAction(residualAction);
