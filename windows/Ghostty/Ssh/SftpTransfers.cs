@@ -41,6 +41,115 @@ internal static class SftpTransfers
         }
     }
 
+    /// <summary>Windows' OpenSSH <c>sftp.exe</c>, found the same way as <see cref="ScpPath"/>.</summary>
+    internal static string SftpPath
+    {
+        get
+        {
+            var system = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System), "OpenSSH", "sftp.exe");
+            return File.Exists(system) ? system : "sftp.exe";
+        }
+    }
+
+    // The last name handed out, so a second paste in the same second gets
+    // a suffix instead of replacing the first. UI thread only.
+    private static string? _lastPasteStamp;
+    private static int _pasteSequence;
+
+    /// <summary>
+    /// Upload a clipboard image to the host's paste folder, then call
+    /// <paramref name="typeText"/> with its remote path. Nothing is typed
+    /// unless the upload succeeded.
+    /// </summary>
+    public static async Task PasteImageAsync(SshTarget target, byte[] png, Action<string> typeText)
+    {
+        var notices = App.NotificationService;
+        var now = DateTime.Now;
+        var stamp = ImagePaste.FileName(now);
+        _pasteSequence = stamp == _lastPasteStamp ? _pasteSequence + 1 : 0;
+        _lastPasteStamp = stamp;
+        var name = ImagePaste.FileName(now, _pasteSequence);
+
+        var work = Path.Combine(Path.GetTempPath(), "Wintty", "paste-" + Guid.NewGuid().ToString("N"));
+        using var cts = new CancellationTokenSource();
+        var progress = new Notice
+        {
+            Title = $"Pasting image to {target.Display}",
+            IsClosable = false,
+            Actions = [new NoticeAction("Cancel", cts.Cancel)],
+        };
+        notices?.Show(progress);
+
+        ProcessResult result;
+        try
+        {
+            Directory.CreateDirectory(work);
+            await File.WriteAllBytesAsync(Path.Combine(work, name), png, cts.Token);
+            var script = Path.Combine(work, "batch.txt");
+            await File.WriteAllTextAsync(script, ImagePaste.BatchScript(name, name), cts.Token);
+            result = await RunProcessAsync(SftpPath, ImagePaste.SftpArgs(target, script), work, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            result = new ProcessResult(-1, "", "", Canceled: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            result = new ProcessResult(-1, ex.Message, "", Canceled: false);
+        }
+        finally
+        {
+            notices?.Dismiss(progress);
+            try { Directory.Delete(work, recursive: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+
+        if (result.Canceled) return;
+
+        if (result.ExitCode == 0)
+        {
+            var home = ImagePaste.ParseHome(result.Stdout);
+            typeText(home is null
+                ? "~/" + ImagePaste.RemoteDirectory + "/" + name + " "
+                : ImagePaste.TypedPath(home, name));
+            notices?.Show(new Notice
+            {
+                Title = $"Pasted image as {name}",
+                Message = $"Saved in ~/{ImagePaste.RemoteDirectory} on {target.Display}.",
+                Severity = NoticeSeverity.Success,
+                AutoDismissAfter = TimeSpan.FromSeconds(5),
+            });
+            return;
+        }
+
+        // The folder lines may fail harmlessly (the folder exists); keep
+        // their complaints out of what is classified and shown.
+        var stderr = WithoutFolderNoise(result.Stderr);
+        notices?.Show(new Notice
+        {
+            Title = "Could not paste the image",
+            Message = ScpFailure.Classify(stderr) == ScpFailureKind.NeedsInteraction
+                ? "The host asked for a password or passphrase. Image paste signs in only with an ssh key or agent; drop the image file on the pane instead."
+                : ScpFailure.Summarize(stderr),
+            Severity = NoticeSeverity.Error,
+        });
+    }
+
+    private static string WithoutFolderNoise(string stderr)
+    {
+        var kept = new StringBuilder();
+        foreach (var line in stderr.Split('\n'))
+        {
+            if (line.Contains("mkdir", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("Couldn't create directory", StringComparison.OrdinalIgnoreCase) ||
+                line.Contains("setstat", StringComparison.OrdinalIgnoreCase))
+                continue;
+            kept.Append(line).Append('\n');
+        }
+        return kept.ToString();
+    }
+
     public static Task UploadAsync(
         SshTarget target,
         IReadOnlyList<string> localPaths,
@@ -106,14 +215,14 @@ internal static class SftpTransfers
         };
         notices?.Show(progress);
 
-        ScpResult result;
+        ProcessResult result;
         try
         {
-            result = await RunScpAsync(batchArgs, cts.Token);
+            result = await RunProcessAsync(ScpPath, batchArgs, workingDirectory: null, cts.Token);
         }
         catch (Exception ex)
         {
-            result = new ScpResult(-1, ex.Message, Canceled: false);
+            result = new ProcessResult(-1, ex.Message, "", Canceled: false);
         }
         finally
         {
@@ -163,13 +272,15 @@ internal static class SftpTransfers
         });
     }
 
-    private readonly record struct ScpResult(int ExitCode, string Stderr, bool Canceled);
+    private readonly record struct ProcessResult(int ExitCode, string Stderr, string Stdout, bool Canceled);
 
-    private static async Task<ScpResult> RunScpAsync(IReadOnlyList<string> args, CancellationToken ct)
+    private static async Task<ProcessResult> RunProcessAsync(
+        string program, IReadOnlyList<string> args, string? workingDirectory, CancellationToken ct)
     {
         var psi = new ProcessStartInfo
         {
-            FileName = ScpPath,
+            FileName = program,
+            WorkingDirectory = workingDirectory ?? "",
             UseShellExecute = false,
             CreateNoWindow = true,
             RedirectStandardError = true,
@@ -178,6 +289,7 @@ internal static class SftpTransfers
             // that slips through gets EOF instead of hanging the transfer.
             RedirectStandardInput = true,
             StandardErrorEncoding = Encoding.UTF8,
+            StandardOutputEncoding = Encoding.UTF8,
         };
         foreach (var arg in args) psi.ArgumentList.Add(arg);
 
@@ -189,7 +301,12 @@ internal static class SftpTransfers
             if (e.Data is not null && stderr.Length < 16 * 1024)
                 lock (stderr) stderr.AppendLine(e.Data);
         };
-        process.OutputDataReceived += static (_, _) => { };
+        var stdout = new StringBuilder();
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data is not null && stdout.Length < 16 * 1024)
+                lock (stdout) stdout.AppendLine(e.Data);
+        };
 
         process.Start();
         process.StandardInput.Close();
@@ -204,12 +321,15 @@ internal static class SftpTransfers
         {
             // scp runs ssh as a child; take the whole tree down.
             try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            return new ScpResult(-1, "", Canceled: true);
+            return new ProcessResult(-1, "", "", Canceled: true);
         }
 
-        string text;
-        lock (stderr) text = stderr.ToString();
-        return new ScpResult(process.ExitCode, text, Canceled: false);
+        // WaitForExitAsync returns after the redirected streams reach EOF,
+        // so both buffers are complete here.
+        string err, output;
+        lock (stderr) err = stderr.ToString();
+        lock (stdout) output = stdout.ToString();
+        return new ProcessResult(process.ExitCode, err, output, Canceled: false);
     }
 
     private static void ShowInFolder(string directory, string name)
