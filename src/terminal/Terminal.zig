@@ -21443,8 +21443,8 @@ test "Terminal: reflow after a hyperlink capacity step that adds no room" {
     });
     defer t.deinit(alloc);
 
-    var stream = t.vtStream();
-    defer stream.deinit();
+    var s = t.vtStream();
+    defer s.deinit();
     const pages = &t.screens.active.pages;
 
     // One cell per link. After 51 links, move down 80 rows: the next
@@ -21452,8 +21452,8 @@ test "Terminal: reflow after a hyperlink capacity step that adds no room" {
     // the page it lands on a value that isn't a power of two.
     var buf: [64]u8 = undefined;
     for (0..1663) |i| {
-        stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b]8;;https://e/{d}\x07a\x1b]8;;\x07", .{i}));
-        if (i == 50) for (0..80) |_| stream.nextSlice("\r\n");
+        s.nextSlice(try std.fmt.bufPrint(&buf, "\x1b]8;;https://e/{d}\x07a\x1b]8;;\x07", .{i}));
+        if (i == 50) for (0..80) |_| s.nextSlice("\r\n");
     }
 
     // The set is full, and its capacity is below the largest value but
@@ -21474,9 +21474,9 @@ test "Terminal: reflow after a hyperlink capacity step that adds no room" {
     }
 
     // More links on a second page.
-    while (pages.pages.first == pages.pages.last) stream.nextSlice("\r\n");
+    while (pages.pages.first == pages.pages.last) s.nextSlice("\r\n");
     for (1663..1763) |i| {
-        stream.nextSlice(try std.fmt.bufPrint(&buf, "\x1b]8;;https://e/{d}\x07a\x1b]8;;\x07", .{i}));
+        s.nextSlice(try std.fmt.bufPrint(&buf, "\x1b]8;;https://e/{d}\x07a\x1b]8;;\x07", .{i}));
     }
 
     // At one column both pages reflow into one page, which starts with
